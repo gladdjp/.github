@@ -1,0 +1,389 @@
+---
+# 秘密情報・依存の既知の脆弱性・危険な書き方を検査する再利用ワークフロー。
+# org のリポジトリから呼び出して使う。
+#
+# | job         | 道具        | 動くとき                          | 落とす条件                                   |
+# |-------------|-------------|-----------------------------------|----------------------------------------------|
+# | gitleaks    | gitleaks    | pull_request                      | PR のコミットに秘密らしき値が 1 件以上       |
+# | osv-scanner | osv-scanner | いつでも（schedule・手動も含む）  | 例外に無い脆弱性が osv-fail-severity 以上    |
+# | semgrep     | semgrep     | pull_request                      | PR で増えた ERROR のルールの検出が 1 件以上  |
+#
+# 許可リスト・例外・独自ルールは、呼び出し側のリポジトリに置く（gladdjp/.github は公開リポジトリのため）:
+#   .gitleaks.toml     gitleaks の設定（[extend] useDefault = true に allowlist を足す）
+#   osv-scanner.toml   osv-scanner の例外。[[IgnoredVulns]] ごとに reason と ignoreUntil が必須で、
+#                      ignoreUntil は今日から osv-max-ignore-days 日以内でなければ落とす
+#   .semgrep/          semgrep の独自ルール
+# どれも無ければ既定のルールだけで動く（osv-scanner.toml が無いときは例外なし）。
+#
+# 呼び出し方（呼び出し側の .github/workflows/security.yml）:
+#
+#   on:
+#     pull_request:
+#       branches: [main]
+#     schedule:
+#       - cron: "0 0 * * 1"   # 依存を変えなくても、新しく公表された脆弱性で落ちるようになるため
+#     workflow_dispatch:
+#   permissions:
+#     contents: read          # この workflow と同じにする。足りないと startup_failure になる
+#   jobs:
+#     scan:
+#       uses: gladdjp/.github/.github/workflows/security-scan.yml@<40 桁のコミット SHA>
+#       with:
+#         osv-lockfiles: |
+#           pnpm-lock.yaml
+#
+# 呼び出しはタグやブランチではなくコミット SHA で固定する。
+# 必須チェックにするときは、ジョブ名「<呼び出し側のジョブ名> / gitleaks」などを指定する。
+#
+# 道具は版と SHA-256（docker イメージは digest）で固定して入れる。action のタグや latest は使わない
+# （タグは差し替えられうる）。版を上げるときは配布元の checksums ファイルから値を写し、出典を PR に書く。
+name: security-scan
+
+on:
+  workflow_call:
+    inputs:
+      osv-lockfiles:
+        description: osv-scanner で調べる lockfile（1 行に 1 つ、リポジトリのルートからのパス）
+        type: string
+        required: true
+      osv-config:
+        description: osv-scanner の例外ファイル（無ければ例外なし）
+        type: string
+        default: osv-scanner.toml
+      osv-fail-severity:
+        description: この重大度以上の脆弱性が残ったら落とす（HIGH または CRITICAL）
+        type: string
+        default: HIGH
+      osv-max-ignore-days:
+        description: 例外の ignoreUntil に許す、今日からの日数の上限
+        type: number
+        default: 90
+      osv-report-only:
+        description: true なら osv-scanner は結果を出すだけで落とさない（導入時の棚卸しが終わるまで）
+        type: boolean
+        default: false
+      gitleaks-config:
+        description: gitleaks の設定ファイル（無ければ既定のルール）
+        type: string
+        default: .gitleaks.toml
+      semgrep-configs:
+        description: semgrep のルール（空白区切り。p/・r/ 以外で存在しないパスは飛ばす）
+        type: string
+        default: p/typescript p/nodejs .semgrep/
+      semgrep-excludes:
+        description: semgrep で見ないパスのパターン（空白区切り）
+        type: string
+        default: "*.spec.ts *.e2e-spec.ts *.test.ts"
+      runner:
+        description: ランナーのラベル
+        type: string
+        default: ubuntu-24.04
+
+permissions:
+  contents: read
+
+env:
+  GITLEAKS_VERSION: 8.30.1
+  # https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_checksums.txt
+  GITLEAKS_SHA256_ARM64: e4a487ee7ccd7d3a7f7ec08657610aa3606637dab924210b3aee62570fb4b080
+  GITLEAKS_SHA256_X64: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+  OSV_SCANNER_VERSION: 2.3.5
+  # https://github.com/google/osv-scanner/releases/download/v2.3.5/osv-scanner_SHA256SUMS
+  OSV_SCANNER_SHA256_ARM64: fa46ad2b3954db5d5335303d45de921613393285d9a93c140b63b40e35e9ce50
+  OSV_SCANNER_SHA256_AMD64: bb30c580afe5e757d3e959f4afd08a4795ea505ef84c46962b9a738aa573b41b
+  # semgrep 1.186.0（amd64・arm64 をまとめたイメージインデックスの digest）
+  SEMGREP_IMAGE: semgrep/semgrep@sha256:6e1b04340e60e910fbb4ddbf3c857ab0918f064417ad5ac530014ccb3cf8c8f1
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  gitleaks:
+    name: gitleaks
+    if: github.event_name == 'pull_request'
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # PR のコミット範囲（base..head）を見る。同じ PR の後のコミットで消した秘密も、
+          # 履歴に入った時点で検出する
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install gitleaks
+        run: |
+          set -euo pipefail
+          case "$(uname -m)" in
+            aarch64|arm64) arch=arm64; sum="$GITLEAKS_SHA256_ARM64" ;;
+            x86_64) arch=x64; sum="$GITLEAKS_SHA256_X64" ;;
+            *) echo "::error::unsupported arch $(uname -m)"; exit 1 ;;
+          esac
+          f="gitleaks_${GITLEAKS_VERSION}_linux_${arch}.tar.gz"
+          curl -fsSLo "$RUNNER_TEMP/$f" "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/$f"
+          echo "$sum  $RUNNER_TEMP/$f" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/$f" -C "$RUNNER_TEMP" gitleaks
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+
+      - name: Scan the commits of the PR
+        env:
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          CONFIG: ${{ inputs.gitleaks-config }}
+        # 設定は PR 側のものを読む。許可を広げる変更は差分に出るため、レビューで止める。
+        # --redact で値は伏せる（ログ・要約・注釈のどこにも出さない）
+        run: |
+          set -euo pipefail
+          args=()
+          if [ -f "$CONFIG" ]; then args+=(--config "$CONFIG"); fi
+          gitleaks git . "${args[@]}" \
+            --redact \
+            --no-banner \
+            --report-format json \
+            --report-path "$RUNNER_TEMP/gitleaks.json" \
+            --log-opts="--no-merges origin/${BASE_REF}..${HEAD_SHA}" || rc=$?
+          n=$(jq length "$RUNNER_TEMP/gitleaks.json")
+          {
+            echo "### gitleaks（PR のコミット）"
+            echo
+            echo "検出: ${n} 件（値は伏せている）"
+            jq -r '.[] | "- `\(.File):\(.StartLine)` \(.RuleID)（\(.Commit[0:10])）"' "$RUNNER_TEMP/gitleaks.json"
+          } >> "$GITHUB_STEP_SUMMARY"
+          jq -r '.[] | "::error file=\(.File),line=\(.StartLine)::gitleaks \(.RuleID) (commit \(.Commit[0:10]))"' "$RUNNER_TEMP/gitleaks.json"
+          exit "${rc:-0}"
+
+  osv-scanner:
+    name: osv-scanner
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install osv-scanner
+        run: |
+          set -euo pipefail
+          case "$(uname -m)" in
+            aarch64|arm64) arch=arm64; sum="$OSV_SCANNER_SHA256_ARM64" ;;
+            x86_64) arch=amd64; sum="$OSV_SCANNER_SHA256_AMD64" ;;
+            *) echo "::error::unsupported arch $(uname -m)"; exit 1 ;;
+          esac
+          bin="$RUNNER_TEMP/osv-scanner"
+          curl -fsSLo "$bin" "https://github.com/google/osv-scanner/releases/download/v${OSV_SCANNER_VERSION}/osv-scanner_linux_${arch}"
+          echo "$sum  $bin" | sha256sum -c -
+          chmod +x "$bin"
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+
+      - name: Scan lockfiles
+        env:
+          LOCKFILES: ${{ inputs.osv-lockfiles }}
+          CONFIG: ${{ inputs.osv-config }}
+        run: |
+          set -euo pipefail
+          args=()
+          while IFS= read -r f; do
+            [ -n "$f" ] && args+=(-L "$f")
+          done <<< "$LOCKFILES"
+          if [ -f "$CONFIG" ]; then args+=(--config "$CONFIG"); fi
+          # 例外に無い脆弱性が 1 件でもあると重大度に関係なく 1 で終わるため、判定は次の step で行う
+          osv-scanner scan source "${args[@]}" --format json --output "$RUNNER_TEMP/osv.json" || rc=$?
+          if [ "${rc:-0}" -gt 1 ]; then exit "$rc"; fi
+
+      - name: Fail on severity threshold
+        env:
+          CONFIG: ${{ inputs.osv-config }}
+          THRESHOLD: ${{ inputs.osv-fail-severity }}
+          MAX_DAYS: ${{ inputs.osv-max-ignore-days }}
+          REPORT_ONLY: ${{ inputs.osv-report-only }}
+        # 判定のスクリプトはこのファイルに埋め込む（呼び出し側からは、このリポジトリの他のファイルが見えないため）
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/osv-gate.py" <<'PY'
+          #!/usr/bin/env python3
+          """osv-scanner の JSON を読み、HIGH 以上が残っていれば落とす。例外ファイルの書式も確かめる。
+
+          osv-scanner 自体には重大度のしきい値が無く、例外に無い脆弱性が 1 件でもあれば LOW でも
+          終了コード 1 になるため、このスクリプトで判定する。
+
+          使い方: osv-gate.py <osv.json> <osv-scanner.toml|-> <HIGH|CRITICAL> <max-ignore-days>
+          環境変数 GITHUB_STEP_SUMMARY があれば要約を書き、REPORT_ONLY=true なら常に 0 で終わる。
+          """
+          import datetime as dt
+          import json
+          import os
+          import re
+          import sys
+
+          LEVELS = {"LOW": 1, "MODERATE": 2, "MEDIUM": 2, "HIGH": 3, "CRITICAL": 4}
+
+
+          def cvss_bucket(score):
+              try:
+                  s = float(score)
+              except (TypeError, ValueError):
+                  return "UNKNOWN"
+              return "CRITICAL" if s >= 9 else "HIGH" if s >= 7 else "MODERATE" if s >= 4 else "LOW"
+
+
+          def severity(group, vulns):
+              # GHSA の重大度（Dependabot と同じ物差し）を優先し、無ければ CVSS の点数から決める
+              for v in vulns:
+                  if v["id"] in group["ids"]:
+                      s = (v.get("database_specific") or {}).get("severity")
+                      if s:
+                          return s.upper()
+              return cvss_bucket(group.get("max_severity"))
+
+
+          def parse_ignores(path):
+              if path == "-" or not os.path.exists(path):
+                  return []
+              text = open(path, encoding="utf-8").read()
+              try:
+                  import tomllib  # Python 3.11+
+
+                  return tomllib.loads(text).get("IgnoredVulns", [])
+              except ModuleNotFoundError:
+                  items = []
+                  for block in re.split(r"^\[\[IgnoredVulns\]\]\s*$", text, flags=re.M)[1:]:
+                      item = {}
+                      for key in ("id", "reason"):
+                          m = re.search(rf'^\s*{key}\s*=\s*"(.*)"\s*$', block, re.M)
+                          if m:
+                              item[key] = m.group(1)
+                      m = re.search(r"^\s*ignoreUntil\s*=\s*(\S+)", block, re.M)
+                      if m:
+                          item["ignoreUntil"] = dt.datetime.fromisoformat(m.group(1).strip('"').replace("Z", "+00:00"))
+                      items.append(item)
+                  return items
+
+
+          def main():
+              report, config, threshold, max_days = sys.argv[1], sys.argv[2], sys.argv[3].upper(), int(sys.argv[4])
+              if threshold not in ("HIGH", "CRITICAL"):
+                  print(f"::error::osv-fail-severity は HIGH か CRITICAL（指定: {sys.argv[3]}）")
+                  return 2
+              report_only = os.environ.get("REPORT_ONLY", "false") == "true"
+              now = dt.datetime.now(dt.timezone.utc)
+              problems = []
+
+              for item in parse_ignores(config):
+                  vid = item.get("id", "<id なし>")
+                  until = item.get("ignoreUntil")
+                  if not str(item.get("reason", "")).strip():
+                      problems.append(f"例外 {vid}: reason がない")
+                  if until is None:
+                      problems.append(f"例外 {vid}: ignoreUntil がない")
+                  else:
+                      if isinstance(until, dt.date) and not isinstance(until, dt.datetime):
+                          until = dt.datetime.combine(until, dt.time(), dt.timezone.utc)
+                      if until.tzinfo is None:
+                          until = until.replace(tzinfo=dt.timezone.utc)
+                      if until - now > dt.timedelta(days=max_days):
+                          problems.append(f"例外 {vid}: ignoreUntil が {max_days} 日より先（{until.date()}）")
+
+              data = json.load(open(report, encoding="utf-8")) if os.path.getsize(report) else {}
+              rows, counts = [], {}
+              for res in data.get("results", []):
+                  src = os.path.relpath(res["source"]["path"], os.environ.get("GITHUB_WORKSPACE", os.getcwd()))
+                  for pkg in res.get("packages", []):
+                      name = f'{pkg["package"]["name"]}@{pkg["package"]["version"]}'
+                      for g in pkg.get("groups", []):
+                          sev = severity(g, pkg.get("vulnerabilities", []))
+                          counts[sev] = counts.get(sev, 0) + 1
+                          if LEVELS.get(sev, 0) >= LEVELS[threshold]:
+                              ghsa = next((i for i in g["ids"] if i.startswith("GHSA-")), g["ids"][0])
+                              rows.append((sev, name, ghsa, src))
+
+              rows.sort(key=lambda r: (-LEVELS.get(r[0], 0), r[1]))
+              lines = [f"### osv-scanner（{threshold} 以上で失敗）", "", f"重大度ごとの件数（例外を除く）: {counts or 'なし'}", ""]
+              if rows:
+                  lines += ["| 重大度 | パッケージ | ID | lockfile |", "|---|---|---|---|"]
+                  lines += [f"| {s} | `{n}` | [{i}](https://osv.dev/vulnerability/{i}) | `{p}` |" for s, n, i, p in rows]
+              lines += [f"- {p}" for p in problems]
+              if report_only and (rows or problems):
+                  lines += ["", "osv-report-only のため、このジョブは落とさない。"]
+              summary = "\n".join(lines) + "\n"
+              print(summary)
+              if os.environ.get("GITHUB_STEP_SUMMARY"):
+                  with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
+                      f.write(summary)
+              level = "warning" if report_only else "error"
+              for s, n, i, p in rows:
+                  print(f"::{level} file={p}::{s} {n} {i}")
+              for p in problems:
+                  print(f"::{level}::{p}")
+
+              failed = bool(rows or problems)
+              return 0 if report_only or not failed else 1
+
+
+          if __name__ == "__main__":
+              sys.exit(main())
+          PY
+          python3 "$RUNNER_TEMP/osv-gate.py" "$RUNNER_TEMP/osv.json" "$CONFIG" "$THRESHOLD" "$MAX_DAYS"
+
+      - name: Upload report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: osv-scanner
+          path: ${{ runner.temp }}/osv.json
+          retention-days: 30
+          if-no-files-found: ignore
+
+  semgrep:
+    name: semgrep
+    if: github.event_name == 'pull_request'
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # --baseline-commit で PR の base と比べるため、base のコミットまで取る
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Scan the diff of the PR
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          CONFIGS: ${{ inputs.semgrep-configs }}
+          EXCLUDES: ${{ inputs.semgrep-excludes }}
+        # 差分だけを見る（--baseline-commit）。既存の該当箇所では落ちず、PR で増えたものだけが残る
+        run: |
+          set -euo pipefail
+          args=()
+          for c in $CONFIGS; do
+            case "$c" in
+              p/*|r/*) args+=(--config "$c") ;;
+              *) if [ -e "$c" ]; then args+=(--config "$c"); fi ;;
+            esac
+          done
+          for e in $EXCLUDES; do args+=(--exclude "$e"); done
+          # コンテナの中の git が /src を「所有者の違うリポジトリ」として拒まないよう、safe.directory を環境変数で渡す
+          docker run --rm \
+            -v "$GITHUB_WORKSPACE:/src" -w /src \
+            -v "$RUNNER_TEMP:/out" \
+            -e SEMGREP_SEND_METRICS=off \
+            -e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0=/src \
+            "$SEMGREP_IMAGE" \
+            semgrep scan --metrics=off --disable-version-check \
+              "${args[@]}" \
+              --baseline-commit "$BASE_SHA" \
+              --severity ERROR \
+              --json --output /out/semgrep.json \
+              --error || rc=$?
+          n=$(jq '.results | length' "$RUNNER_TEMP/semgrep.json")
+          {
+            echo "### semgrep（PR で増えた ERROR）"
+            echo
+            echo "検出: ${n} 件"
+            jq -r '.results[] | "- `\(.path):\(.start.line)` \(.check_id)"' "$RUNNER_TEMP/semgrep.json"
+          } >> "$GITHUB_STEP_SUMMARY"
+          jq -r '.results[] | "::error file=\(.path),line=\(.start.line)::\(.check_id): \(.extra.message | gsub("\n"; " "))"' "$RUNNER_TEMP/semgrep.json"
+          exit "${rc:-0}"
